@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Artisan Adventures</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;700&display=swap" rel="stylesheet">
+    <script src="https://cdn.socket.io/4.6.0/socket.io.min.js"></script>
+    <style>
+        body {
+            font-family: 'Cinzel', sans-serif;
+            background-color: #0d0d1a;
+            color: white;
+            margin: 0;
+            overflow: hidden;
+        }
+        canvas {
+            display: block;
+            position: absolute;
+            top: 0;
+            left: 0;
+        }
+        #lobby {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            background-color: rgba(0, 0, 0, 0.7);
+            padding: 20px;
+            border-radius: 8px;
+        }
+        #nameInput {
+            color: gold;
+            font-size: 16px;
+            padding: 10px;
+            margin: 10px;
+        }
+        #joinButton {
+            background-color: gold;
+            border: none;
+            color: black;
+            padding: 10px;
+            cursor: pointer;
+            font-weight: bold;
+            margin: 10px;
+        }
+        #globalLeaderboard {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 10px;
+            border-radius: 8px;
+            font-size: 16px;
+        }
+        #deathScreen, #countdown, #reconnectOverlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            flex-direction: column;
+            background-color: rgba(0, 0, 0, 0.8);
+            color: white;
+        }
+        #deathScreen {
+            display: none;
+        }
+        #countdown {
+            display: none;
+        }
+        #reconnectOverlay {
+            display: none;
+        }
+        #respawnBtn, #lobbyBtn {
+            background-color: gold;
+            border: none;
+            color: black;
+            padding: 10px;
+            cursor: pointer;
+            font-weight: bold;
+            margin: 10px;
+        }
+    </style>
+</head>
+<body>
+    <div style="position:fixed;top:0;left:0;right:0;background:#ff6b35;color:white;text-align:center;padding:6px;font-size:13px;z-index:9999;">🎮 Demo client — deploy server.js on Railway/Render for full multiplayer. <a href="https://github.com/caytec/artisan-adventures" style="color:white">Get server code →</a></div>
+    <canvas id="gameCanvas"></canvas>
+    <div id="lobby">
+        <h1>Artisan Adventures</h1>
+        <input type="text" id="nameInput" placeholder="Enter your name">
+        <button id="joinButton">Join</button>
+    </div>
+    <div id="globalLeaderboard"></div>
+    <div id="deathScreen">
+        <h1>YOU DIED</h1>
+        <p id="finalScoreText"></p>
+        <p id="bestScoreText"></p>
+        <button id="respawnBtn">Respawn</button>
+        <button id="lobbyBtn">Return to Lobby</button>
+    </div>
+    <div id="countdown">
+        <h1 id="countdownText"></h1>
+    </div>
+    <div id="reconnectOverlay">
+        <h1>Reconnecting...</h1>
+    </div>
+    <script>
+        let gameState = 'lobby';
+        const SERVER_URL = window.location.hostname === 'localhost' ? 'http://localhost:3000' : '';
+        const socket = io(SERVER_URL);
+        let playerId = null;
+        let roomId = null;
+        let playerProfile = { level: 1, xp: 0, allTimeScore: 0 };
+        let predictedX = 1500;
+        let predictedY = 1500;
+        let playerHp = 100;
+        let playerMaxHp = 100;
+        let playerScore = 0;
+        let playerXp = 0;
+        let playerLevel = 1;
+        let ping = 0;
+        let pingStart = 0;
+        let gameTimer = 600;
+        let leaderboard = [];
+        let particles = [];
+        const SPEED = 4;
+        const WORLD_W = 3000;
+        const WORLD_H = 3000;
+        const remoteEntities = new Map();
+        const serverBots = [];
+        const serverCollectibles = [];
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = window.innerWidth; 
+        canvas.height = window.innerHeight; 
+        class Particle {
+            constructor(x, y, color) {
+                this.x = x;
+                this.y = y;
+                this.color = color;
+                this.vx = Math.random() * 6 - 3; // Random x velocity
+                this.vy = Math.random() * 6 - 3; // Random y velocity
+                this.life = 60; // Particle life
+                this.maxLife = 60;
+                this.size = Math.random() * 4 + 2; // Random size between 2 and 6
+            }
+            update() {
+                this.x += this.vx;
+                this.y += this.vy;
+                this.life--;
+            }
+            draw() {
+                const alpha = this.life / this.maxLife;
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                ctx.fillStyle = `rgba(${this.color.r}, ${this.color.g}, ${this.color.b}, ${alpha})`;
+                ctx.fill();
+            }
+        }
+        const cam = { x: 0, y: 0 };
+        function updateCamera() {
+            cam.x = Math.min(Math.max(predictedX, WORLD_W / 2), WORLD_W - canvas.width / 2);
+            cam.y = Math.min(Math.max(predictedY, WORLD_H / 2), WORLD_H - canvas.height / 2);
+        }
+        function updateInterpolation() {
+            remoteEntities.forEach((entity) => {
+                entity.renderX += (entity.x - entity.renderX) * 0.2;
+                entity.renderY += (entity.y - entity.renderY) * 0.2;
+            });
+        }
+        socket.on('connect', () => {
+            socket.emit('requestLeaderboard');
+        });
+        socket.on('roomJoined', (data) => {
+            roomId = data.roomId;
+            playerId = socket.id; // Store the player's ID
+            playerProfile = data.playerProfile;
+            hideLobby();
+            startCountdown();
+        });
+        socket.on('gameState', (data) => {
+            gameTimer = data.timeRemaining;
+        });
+        socket.on('playerDied', (data) => {
+            if (data.playerId === socket.id) {
+                spawnParticles(predictedX, predictedY, { r: 255, g: 0, b: 0 }); // Death particles
+                showDeathScreen(playerProfile.allTimeScore);
+            }
+        });
+        socket.on('disconnect', () => {
+            document.getElementById('reconnectOverlay').style.display = 'flex';
+        });
+        socket.on('reconnect', () => {
+            document.getElementById('reconnectOverlay').style.display = 'none';
+        });
+        function spawnParticles(x, y, color) {
+            for (let i = 0; i < 10; i++) {
+                particles.push(new Particle(x, y, color));
+            }
+        }
+        function hideLobby() {
+            document.getElementById('lobby').style.display = 'none';
+        }
+        function showDeathScreen(finalScore) {
+            document.getElementById('finalScoreText').innerText = `Final Score: ${finalScore}`;
+            document.getElementById('deathScreen').style.display = 'flex';
+        }
+        function startCountdown() {
+            gameState = 'countdown';
+            document.getElementById('countdown').style.display = 'flex';
+            let countdownStep = 3;
+            const interval = setInterval(() => {
+                if (countdownStep > 0) {
+                    document.getElementById('countdownText').innerText = countdownStep;
+                    countdownStep--;
+                } else {
+                    document.getElementById('countdownText').innerText = 'GO!';
+                    clearInterval(interval);
+                    setTimeout(() => {
+                        document.getElementById('countdown').style.display = 'none';
+                        gameState = 'playing';
+                    }, 1000);
+                }
+            }, 1000);
+        }
+        function updatePrediction() {
+            if (gameState === 'playing') {
+                let dx = 0;
+                let dy = 0;
+                if (keys.W) dy = -1;
+                if (keys.S) dy = 1;
+                if (keys.A) dx = -1;
+                if (keys.D) dx = 1;
+                const magnitude = Math.sqrt(dx * dx + dy * dy);
+                if (magnitude > 0) {
+                    dx /= magnitude;
+                    dy /= magnitude;
+                    predictedX += dx * SPEED;
+                    predictedY += dy * SPEED;
+                    socket.emit('playerInput', { dx, dy });
+                }
+            }
+        }
+        function drawWorld() {
+            ctx.save();
+            ctx.translate(-cam.x, -cam.y);
+            const gradient = ctx.createRadialGradient(predictedX, predictedY, 0, predictedX, predictedY, canvas.height);
+            gradient.addColorStop(0, 'rgba(255, 255, 255, 0.4)');
+            gradient.addColorStop(1, 'rgba(0, 0, 0, 1)');
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+            ctx.restore();
+        }
+        function drawParticles() {
+            particles.forEach((particle, index) => {
+                particle.update();
+                particle.draw();
+                if (particle.life < 1) {
+                    particles.splice(index, 1); // Remove dead particles
+                }
+            });
+        }
+        function drawHUD() {
+            ctx.fillStyle = 'green';
+            ctx.fillRect(20, 20, (playerHp / playerMaxHp) * 200, 16);
+            ctx.fillStyle = 'white';
+            ctx.fillText(`Level: ${playerLevel}`, 20, 62);
+            ctx.fillText(`Score: ${playerScore}`, 20, 80);
+            ctx.fillText(`Ping: ${ping}ms`, canvas.width - 100, 20);
+            ctx.fillText(`Timer: ${Math.floor(gameTimer / 20).toFixed(0)}`, canvas.width / 2 - 30, 20);
+        }
+        window.addEventListener('resize', () => {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        });
+        document.getElementById('joinButton').onclick = () => {
+            const username = document.getElementById('nameInput').value;
+            socket.emit('joinRoom', { username, roomId: 'default' });
+        };
+        document.getElementById('respawnBtn').onclick = () => {
+            socket.emit('respawn');
+            document.getElementById('deathScreen').style.display = 'none';
+            gameState = 'playing';
+        };
+        document.getElementById('lobbyBtn').onclick = () => {
+            document.getElementById('deathScreen').style.display = 'none';
+            document.getElementById('lobby').style.display = 'block';
+            gameState = 'lobby';
+        };
+        const keys = {};
+        window.addEventListener('keydown', (event) => {
+            keys[event.key.toUpperCase()] = true;
+        });
+        window.addEventListener('keyup', (event) => {
+            keys[event.key.toUpperCase()] = false;
+        });
+        requestAnimationFrame(function gameLoop() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            switch (gameState) {
+                case 'playing':
+                    updateCamera();
+                    updatePrediction();
+                    updateInterpolation();
+                    drawWorld();
+                    drawParticles();
+                    drawHUD();
+                    break;
+                case 'countdown':
+                    break;
+            }
+            requestAnimationFrame(gameLoop);
+        });
+    </script>
+</body>
+</html>
